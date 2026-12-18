@@ -48,6 +48,7 @@ import (
 	"yunion.io/x/onecloud-operator/pkg/manager"
 	"yunion.io/x/onecloud-operator/pkg/service-init/component"
 	"yunion.io/x/onecloud-operator/pkg/util/k8sutil"
+	"yunion.io/x/onecloud-operator/pkg/util/onecloud"
 )
 
 type ComponentManager struct {
@@ -226,6 +227,38 @@ func (m *ComponentManager) syncIngress(
 	return nil
 }
 
+// syncServiceConfig updates the options which are explicitly set by the
+// operator into the keystone service config. Options that are not set by the
+// operator are left untouched.
+func (m *ComponentManager) syncServiceConfig(
+	oc *v1alpha1.OnecloudCluster,
+	cType v1alpha1.ComponentType,
+	clustercfg *v1alpha1.OnecloudClusterConfig,
+) error {
+	svcName, svcType, ok := component.GetServiceConfigTarget(cType)
+	if !ok {
+		return nil
+	}
+	cpnt := component.GetComponent(cType)
+	if cpnt == nil {
+		return nil
+	}
+	opt, err := cpnt.GetConfig(oc, clustercfg)
+	if err != nil {
+		return errorswrap.Wrapf(err, "get %q config", cType)
+	}
+	_, remote := component.SplitConfig(opt)
+	if remote.Length() == 0 {
+		return nil
+	}
+	return m.onecloudControl.RunWithSession(oc, func(s *mcclient.ClientSession) error {
+		if _, err := onecloud.EnsureService(s, svcName, svcType); err != nil {
+			return errorswrap.Wrapf(err, "ensure service %q", svcName)
+		}
+		return onecloud.InitServiceConfig(s, svcName, remote)
+	})
+}
+
 func (m *ComponentManager) syncConfigMap(
 	oc *v1alpha1.OnecloudCluster,
 	f cloudComponentFactory,
@@ -284,6 +317,13 @@ func (m *ComponentManager) syncConfigMap(
 				}
 				return errorswrap.Wrap(err, "RunWithSession")
 			}
+		}
+	}
+	if err := m.syncServiceConfig(oc, f.GetComponentType(), clustercfg); err != nil {
+		if controller.StopServices {
+			log.Warningf("sync service config when stop-services: %s", err)
+		} else {
+			return errorswrap.Wrap(err, "sync service config")
 		}
 	}
 	syncCmfunc := func() error {
@@ -709,7 +749,14 @@ func (m *ComponentManager) newConfigMap(componentType v1alpha1.ComponentType, zo
 }
 
 func (m *ComponentManager) newServiceConfigMap(cType v1alpha1.ComponentType, zone string, oc *v1alpha1.OnecloudCluster, opt interface{}) *corev1.ConfigMap {
-	configYaml := jsonutils.Marshal(opt).YAMLString()
+	configObj := jsonutils.Marshal(opt)
+	if component.IsServiceConfigComponent(cType) {
+		// The service can load options, which are allowed to be stored in the
+		// keystone service config, from the remote service config. Only keep
+		// local options and operator explicitly set options in the ConfigMap.
+		configObj = component.FilterConfig(opt)
+	}
+	configYaml := configObj.YAMLString()
 	return m.newConfigMap(cType, zone, oc, configYaml)
 }
 
